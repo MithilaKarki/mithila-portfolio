@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SignBridge Live Demo — Real-Time ASL Sentence Builder</title>
+  <style>
+    :root { --bg: #FAF8F5; --card: #FFFFFF; --text: #1F1D1A; --muted: #5C5750; --rust: #9E3B1E; --border: #E6E1D8; }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: var(--bg); color: var(--text); font-family: system-ui, -apple-system, sans-serif; padding: 1.5rem; }
+    .wrap { max-width: 860px; margin: 0 auto; }
+    .top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 1.25rem; }
+    h1 { font-family: Georgia, serif; font-size: 1.7rem; }
+    a.back { text-decoration: none; color: var(--rust); font-family: monospace; font-size: 0.9rem; font-weight: 600; }
+    .stage { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 1.25rem; }
+    .video-box { position: relative; width: 100%; max-width: 640px; margin: 0 auto; border-radius: 6px; overflow: hidden; background: #141414; aspect-ratio: 4/3; }
+    video, canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
+    .hud { margin-top: 1rem; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.75rem; }
+    .badge { font-family: monospace; background: #F7F1E1; color: #8C641E; padding: 0.45rem 0.8rem; border-radius: 5px; font-size: 0.95rem; font-weight: 600; }
+    .progress-wrap { flex: 1; min-width: 180px; height: 10px; background: #EAE5DC; border-radius: 999px; overflow: hidden; }
+    .progress-bar { height: 100%; width: 0%; background: var(--rust); transition: width 0.08s linear; }
+    .sentence-box { margin-top: 1rem; background: #1F1D1A; color: #FAF8F5; padding: 1rem 1.25rem; border-radius: 6px; font-family: monospace; font-size: 1.3rem; min-height: 58px; display: flex; align-items: center; }
+    .controls { margin-top: 0.9rem; display: flex; gap: 0.6rem; flex-wrap: wrap; }
+    button { padding: 0.55rem 1rem; border-radius: 5px; border: 1px solid var(--border); background: var(--card); font-size: 0.88rem; font-weight: 500; cursor: pointer; }
+    button.primary { background: var(--rust); color: #fff; border-color: var(--rust); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="top">
+      <h1>SignBridge — Live Browser ASL Demo</h1>
+      <a href="./index.html" class="back">← Back to Portfolio</a>
+    </div>
+
+    <div class="stage">
+      <div class="video-box">
+        <video id="webcam" autoplay playsinline></video>
+        <canvas id="overlay"></canvas>
+      </div>
+
+      <div class="hud">
+        <div class="badge" id="statusBadge">Loading MediaPipe &amp; Model...</div>
+        <div class="progress-wrap"><div class="progress-bar" id="holdBar"></div></div>
+      </div>
+
+      <div class="sentence-box"><span id="sentenceOut">_</span></div>
+
+      <div class="controls">
+        <button class="primary" id="startBtn" disabled>Loading...</button>
+        <button onclick="addSpace()">Add Space</button>
+        <button onclick="backspace()">Backspace</button>
+        <button onclick="clearSentence()">Clear</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module">
+    import { HandLandmarker, FilesetResolver } from "./mp_web/vision_bundle.mjs";
+
+    let handLandmarker, weights, running = false;
+    let sentence = "", buffer = [], candidate = null, holdStart = 0, locked = false;
+    const HOLD_MS = 1200;
+
+    const video = document.getElementById("webcam");
+    const canvas = document.getElementById("overlay");
+    const ctx = canvas.getContext("2d");
+    const badge = document.getElementById("statusBadge");
+    const holdBar = document.getElementById("holdBar");
+    const sentenceOut = document.getElementById("sentenceOut");
+    const startBtn = document.getElementById("startBtn");
+
+    window.addSpace = () => { sentence += " "; renderSentence(); };
+    window.backspace = () => { sentence = sentence.slice(0, -1); renderSentence(); };
+    window.clearSentence = () => { sentence = ""; renderSentence(); };
+    function renderSentence() { sentenceOut.textContent = sentence + "_"; }
+
+    function normalizeLandmarks(lms) {
+      const w = lms[0];
+      const coords = lms.map(p => [p.x - w.x, p.y - w.y, p.z - w.z]);
+      let maxDist = 0;
+      for (const [x, y, z] of coords) {
+        const d = Math.hypot(x, y, z);
+        if (d > maxDist) maxDist = d;
+      }
+      const flat = [];
+      for (const [x, y, z] of coords) {
+        flat.push(maxDist > 0 ? x / maxDist : 0, maxDist > 0 ? y / maxDist : 0, maxDist > 0 ? z / maxDist : 0);
+      }
+      return flat;
+    }
+
+    function predict(x) {
+      const dense = (inp, W, b, relu) => W.map((row, i) => {
+        let sum = b[i];
+        for (let j = 0; j < inp.length; j++) sum += row[j] * inp[j];
+        return relu ? Math.max(0, sum) : sum;
+      });
+      const h1 = dense(x, weights.w1, weights.b1, true);
+      const h2 = dense(h1, weights.w2, weights.b2, true);
+      const logits = dense(h2, weights.w3, weights.b3, false);
+      const maxL = Math.max(...logits);
+      const exps = logits.map(v => Math.exp(v - maxL));
+      const sumE = exps.reduce((a, b) => a + b, 0);
+      const probs = exps.map(v => v / sumE);
+      let bestIdx = 0;
+      for (let i = 1; i < probs.length; i++) if (probs[i] > probs[bestIdx]) bestIdx = i;
+      return { letter: weights.labels[bestIdx], conf: probs[bestIdx] };
+    }
+
+    async function init() {
+      try {
+        weights = await (await fetch("./asl_weights.json")).json();
+        const vision = await FilesetResolver.forVisionTasks("./mp_web/wasm");
+        handLandmarker = await HandLandmarker.createFromOptions(vision, {
+          baseOptions: { modelAssetPath: "./hand_landmarker.task" },
+          runningMode: "VIDEO",
+          numHands: 1,
+          minHandDetectionConfidence: 0.65
+        });
+        badge.textContent = "Ready — Click 'Enable Webcam'";
+        startBtn.textContent = "Enable Webcam";
+        startBtn.disabled = false;
+      } catch (err) {
+        badge.textContent = "Error: " + err.message;
+        console.error(err);
+      }
+    }
+
+    startBtn.onclick = async () => {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+      video.srcObject = stream;
+      await video.play();
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      running = true;
+      startBtn.textContent = "Webcam Active";
+      startBtn.disabled = true;
+      loop();
+    };
+
+    function loop() {
+      if (!running) return;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      const res = handLandmarker.detectForVideo(video, performance.now());
+      let detected = null, conf = 0;
+
+      if (res.landmarks && res.landmarks.length > 0) {
+        const lms = res.landmarks[0];
+        ctx.fillStyle = "#38bdf8";
+        for (const p of lms) {
+          ctx.beginPath();
+          ctx.arc(p.x * canvas.width, p.y * canvas.height, 4, 0, 2 * Math.PI);
+          ctx.fill();
+        }
+        const pred = predict(normalizeLandmarks(lms));
+        conf = pred.conf;
+        if (conf >= 0.72) {
+          buffer.push(pred.letter);
+          if (buffer.length > 8) buffer.shift();
+        }
+        if (buffer.length >= 4) {
+          const counts = {};
+          for (const l of buffer) counts[l] = (counts[l] || 0) + 1;
+          const top = Object.entries(counts).sort((a, b) => b[1] - a[1])[0];
+          if (top[1] >= 3) detected = top[0];
+        }
+      } else {
+        buffer = []; candidate = null; locked = false; holdBar.style.width = "0%";
+      }
+
+      if (detected) {
+        badge.textContent = `Sign: ${detected} (${Math.round(conf * 100)}%)`;
+        if (detected !== candidate) {
+          candidate = detected; holdStart = performance.now(); locked = false;
+        } else {
+          const pct = Math.min((performance.now() - holdStart) / HOLD_MS, 1);
+          holdBar.style.width = `${pct * 100}%`;
+          if (pct >= 1 && !locked) {
+            sentence += detected;
+            locked = true;
+            renderSentence();
+          }
+        }
+      } else {
+        badge.textContent = "Show ASL hand sign...";
+        holdBar.style.width = "0%";
+      }
+      requestAnimationFrame(loop);
+    }
+
+    init();
+  </script>
+</body>
+</html>
